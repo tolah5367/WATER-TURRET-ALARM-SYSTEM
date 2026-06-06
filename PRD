@@ -1,0 +1,317 @@
+#include <WiFi.h>
+#include <time.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+#include <RTClib.h>
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+RTC_DS3231 rtc; 
+Servo turretServo;
+
+// =========================================================================
+// PENGATURAN KONEKSI WI-FI (GANTI SESUAI WI-FI RUMAH / HOTSPOT HP)
+// =========================================================================
+const char* ssid     = "Nama_WiFi_Kamu";      
+const char* password = "Password_WiFi_Kamu";  
+
+const char* ntpServer = "id.pool.ntp.org"; 
+const long  gmtOffset_sec = 25200;         // WIB (GMT+7)
+const int   daylightOffset_sec = 0;        
+
+// =========================================================================
+// DEFINISI PIN FISIK
+// =========================================================================
+const int pinSet   = 14;  // Tombol 1: Multi-fungsi Setup
+const int pinUpJ   = 27;  // Tombol 2: TAMBAH SATUAN (+1)
+const int pinUpM   = 26;  // Tombol 3: TAMBAH PULUHAN (+10)
+const int pinStop  = 12;  // Tombol 4: TOMBOL OK / SUBMIT JAWABAN
+const int pinServo = 15;  // Pin Signal Servo Turret (GPIO 15)
+
+// Variabel Waktu Alarm
+int alarmJam = 5;    
+int alarmMenit = 0;  
+
+// State Kontrol Sistem
+bool isSettingMode = false; 
+bool alarmArmed = false;    
+bool alarmActive = false;   
+
+// Variabel Fitur Matematika Perkalian
+int angkaPertama = 0;
+int angkaKedua = 0;
+int jawabanBenar = 0;
+int jawabanUser = 0;
+
+// Variabel Multitasking (Anti-Macet)
+unsigned long lastDisplayUpdate = 0;
+unsigned long lastServoMove = 0;
+bool blinkState = false;
+int servoPos = 0; 
+
+void syncRTCHasilInternet() {
+  struct tm timeinfo;
+  if(!getLocalTime(&timeinfo)){
+    lcd.setCursor(0, 1);
+    lcd.print("NTP Sync Failed ");
+    delay(2000);
+    return;
+  }
+  
+  rtc.adjust(DateTime(
+    timeinfo.tm_year + 1900, 
+    timeinfo.tm_mon + 1, 
+    timeinfo.tm_mday, 
+    timeinfo.tm_hour, 
+    timeinfo.tm_min, 
+    timeinfo.tm_sec
+  ));
+  
+  lcd.setCursor(0, 1);
+  lcd.print("RTC SYNC SUCCESS");
+  delay(2000);
+}
+
+void setup() {
+  Serial.begin(115200);
+  
+  Wire.begin(); 
+  lcd.init();
+  lcd.backlight();
+  
+  ESP32PWM::allocateTimer(0);
+  turretServo.setPeriodHertz(50);
+  
+  pinMode(pinSet, INPUT_PULLUP);
+  pinMode(pinUpJ, INPUT_PULLUP);
+  pinMode(pinUpM, INPUT_PULLUP);
+  pinMode(pinStop, INPUT_PULLUP);
+
+  if (!rtc.begin()) {
+    lcd.setCursor(0, 0);
+    lcd.print("RTC Error!      ");
+    while (1);
+  }
+
+  lcd.setCursor(0, 0);
+  lcd.print("Connecting Wi-Fi");
+  WiFi.begin(ssid, password);
+  
+  int timeoutCounter = 0;
+  while (WiFi.status() != WL_CONNECTED && timeoutCounter < 30) {
+    delay(500);
+    lcd.setCursor(timeoutCounter % 16, 1);
+    lcd.print(".");
+    timeoutCounter++;
+  }
+
+  if(WiFi.status() == WL_CONNECTED) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Connected! ");
+    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+    syncRTCHasilInternet();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  } else {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Timeout!   ");
+    lcd.setCursor(0, 1);
+    lcd.print("Using OfflineRTC");
+    delay(2000);
+  }
+
+  randomSeed(analogRead(34));
+
+  turretServo.attach(pinServo, 500, 2400);
+  turretServo.write(0);
+  delay(500);
+  turretServo.detach(); 
+
+  lcd.clear();
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+  DateTime now = rtc.now();
+
+  // --- 1. NAVIGASI TOMBOL 1 (SET / LOCK / CANCEL ALARM) ---
+  if (digitalRead(pinSet) == LOW && !alarmActive) {
+    delay(50); 
+    if (digitalRead(pinSet) == LOW) {
+      if (!isSettingMode && !alarmArmed) {
+        isSettingMode = true;
+        alarmArmed = false;
+      } 
+      else if (isSettingMode && !alarmArmed) {
+        isSettingMode = false;
+        alarmArmed = true;
+      } 
+      else if (!isSettingMode && alarmArmed) {
+        isSettingMode = false;
+        alarmArmed = false;
+      }
+      lcd.clear(); 
+      while(digitalRead(pinSet) == LOW); 
+    }
+  }
+
+  // --- 2. PENGATURAN JAM & MENIT (TOMBOL 2 & TOMBOL 3) ---
+  if (isSettingMode) {
+    if (digitalRead(pinUpJ) == LOW) {
+      delay(50);
+      if (digitalRead(pinUpJ) == LOW) {
+        alarmJam = (alarmJam + 1) % 24;
+        while(digitalRead(pinUpJ) == LOW);
+      }
+    }
+    if (digitalRead(pinUpM) == LOW) {
+      delay(50);
+      if (digitalRead(pinUpM) == LOW) {
+        alarmMenit = (alarmMenit + 1) % 60;
+        while(digitalRead(pinUpM) == LOW);
+      }
+    }
+  }
+
+  // --- 3. PEMICU ALARM TURRET OTOMATIS (COCOK JADWAL) ---
+  if (alarmArmed && !alarmActive) {
+    if (now.hour() == alarmJam && now.minute() == alarmMenit && now.second() == 0) {
+      alarmActive = true;
+      alarmArmed = false; 
+      
+      // Generate Soal
+      angkaPertama = random(1, 11); 
+      angkaKedua = random(1, 11);   
+      jawabanBenar = angkaPertama * angkaKedua; 
+      jawabanUser = 0;                          
+      
+      turretServo.attach(pinServo, 500, 2400); 
+      
+      // COCOK SEKALI: Tulis struktur matematika sekali saja di sini agar anti-kedip!
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("SOLVE: ");
+      lcd.print(angkaPertama);
+      lcd.print(" x ");
+      lcd.print(angkaKedua);
+      lcd.print(" = ?");
+      
+      lcd.setCursor(0, 1);
+      lcd.print("ANSWER: 0");
+    }
+  }
+
+  // --- 4. INPUT JAWABAN USER SAAT ALARM AKTIF ---
+  if (alarmActive) {
+    // Tombol 2: Tambah angka satuan (+1)
+    if (digitalRead(pinUpJ) == LOW) {
+      delay(50);
+      if (digitalRead(pinUpJ) == LOW) {
+        jawabanUser += 1; 
+        if (jawabanUser > 100) jawabanUser = 0; 
+        
+        // Update HANYA di bagian posisi angkanya saja secara instan
+        lcd.setCursor(8, 1);
+        lcd.print(jawabanUser);
+        lcd.print("   "); 
+        
+        while(digitalRead(pinUpJ) == LOW); 
+      }
+    }
+
+    // Tombol 3: Tambah angka puluhan (+10)
+    if (digitalRead(pinUpM) == LOW) {
+      delay(50);
+      if (digitalRead(pinUpM) == LOW) {
+        jawabanUser += 10; 
+        if (jawabanUser > 100) jawabanUser = 0; 
+        
+        // Update HANYA di bagian posisi angkanya saja secara instan
+        lcd.setCursor(8, 1);
+        lcd.print(jawabanUser);
+        lcd.print("   "); 
+        
+        while(digitalRead(pinUpM) == LOW); 
+      }
+    }
+
+    // Tombol 4: SUBMIT / OK JAWABAN
+    if (digitalRead(pinStop) == LOW) {
+      delay(50);
+      if (digitalRead(pinStop) == LOW) {
+        while(digitalRead(pinStop) == LOW); 
+        
+        if (jawabanUser == jawabanBenar) {
+          alarmActive = false;
+          turretServo.write(0); 
+          delay(600);           
+          turretServo.detach(); 
+          
+          lcd.clear();
+          lcd.setCursor(0, 0);
+          lcd.print("  CORRECT ANSWER"); 
+          lcd.setCursor(0, 1);
+          lcd.print("   GOOD MORNING ");
+          delay(3000); 
+          lcd.clear();
+        } else {
+          // Jika salah, beri peringatan lalu balikkan struktur input jawaban ke awal
+          lcd.setCursor(0, 1);
+          lcd.print("WRONG! RETRY... ");
+          delay(1000);
+          jawabanUser = 0;
+          lcd.setCursor(0, 1);
+          lcd.print("ANSWER: 0       ");
+        }
+      }
+    }
+  }
+
+  // --- 5. EKSEKUSI GERAKAN SAPUAN SERVO CEPAT (350ms) ---
+  if (alarmActive) {
+    if (currentMillis - lastServoMove >= 350) { 
+      lastServoMove = currentMillis;
+      servoPos = (servoPos == 0) ? 180 : 0; 
+      turretServo.write(servoPos);
+    }
+  }
+
+  // --- 6. PENGATUR DISPLAY LCD NORMAL (ANTI-KEDIP) ---
+  // Fungsi timer ini dikunci hanya jalan saat alarm sedang tidak aktif saja!
+  if (!alarmActive && (currentMillis - lastDisplayUpdate >= 250)) {
+    lastDisplayUpdate = currentMillis;
+    blinkState = !blinkState;
+
+    // BARIS 1: JAM RTC REAL TIME
+    lcd.setCursor(0, 0);
+    lcd.print("TIME: "); 
+    if(now.hour() < 10) lcd.print("0"); lcd.print(now.hour()); lcd.print(":");
+    if(now.minute() < 10) lcd.print("0"); lcd.print(now.minute()); lcd.print(":");
+    if(now.second() < 10) lcd.print("0"); lcd.print(now.second());
+    
+    // BARIS 2: STATUS ALARM
+    lcd.setCursor(0, 1);
+    if (isSettingMode) {
+      lcd.print("SET ALARM: ");
+      if (blinkState) {
+        lcd.print("     "); 
+      } else {
+        if(alarmJam < 10) lcd.print("0"); lcd.print(alarmJam);
+        lcd.print(":");
+        if(alarmMenit < 10) lcd.print("0"); lcd.print(alarmMenit);
+      }
+    } 
+    else if (alarmArmed) {
+      lcd.print("ALARM: ");
+      if(alarmJam < 10) lcd.print("0"); lcd.print(alarmJam);
+      lcd.print(":");
+      if(alarmMenit < 10) lcd.print("0"); lcd.print(alarmMenit);
+      lcd.print("        "); 
+    } 
+    else {
+      lcd.print("ALARM NOT SET   ");
+    }
+  }
+}
